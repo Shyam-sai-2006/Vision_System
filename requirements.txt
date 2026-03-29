@@ -1,0 +1,19 @@
+# Core Deep Learning
+torch>=2.1.0
+torchvision>=0.16.0
+
+# YOLO
+ultralytics>=8.1.0
+
+# Face Detection
+insightface>=0.7.3
+onnxruntime-gpu>=1.16.0
+
+# Image Processing
+opencv-python-headless>=4.8.0
+numpy>=1.24.0
+Pillow>=10.0.0
+
+# Utilities
+tqdm>=4.66.0
+pandas>=2.1.0
