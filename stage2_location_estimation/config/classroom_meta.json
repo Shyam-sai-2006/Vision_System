@@ -1,0 +1,21 @@
+{
+    "classroom_name": "Room_A101",
+    "grid_dimensions": {
+        "rows": 6,
+        "columns": 3
+    },
+    "homography_matrix": [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0]
+    ],
+    "calibration_points": {
+        "image_corners": [],
+        "floor_corners": []
+    },
+    "heuristics": {
+        "containment_threshold_iou": 0.65,
+        "head_to_feet_multiplier": 3.5,
+        "seat_snapping_tolerance_pixels": 150.0
+    }
+}
