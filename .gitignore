@@ -3,10 +3,6 @@
 *.h5
 *.ckpt
 
-# Data folders
-input/
-output/
-stage2_depth_map/
 
 # Python cache
 __pycache__/

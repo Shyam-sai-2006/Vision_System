@@ -1,99 +1,114 @@
 import numpy as np
+import math
 
 class SpatialUnifier:
     def __init__(self, config):
-        """Initializes with heuristics from the classroom config."""
-        self.threshold = config.get("heuristics", {}).get("containment_threshold_iou", 0.65)
-        self.head_multiplier = config.get("heuristics", {}).get("head_to_feet_multiplier", 3.5)
-
-    def _get_iou_containment(self, inner_box, outer_box):
-        """Calculates the percentage of the inner_box that is inside the outer_box."""
-        ix1, iy1, ix2, iy2 = inner_box
-        ox1, oy1, ox2, oy2 = outer_box
-
-        x_left = max(ix1, ox1)
-        y_top = max(iy1, oy1)
-        x_right = min(ix2, ox2)
-        y_bottom = min(iy2, oy2)
-
-        if x_right < x_left or y_bottom < y_top:
-            return 0.0
-
-        intersection_area = (x_right - x_left) * (y_bottom - y_top)
-        inner_area = (ix2 - ix1) * (iy2 - iy1)
-        return intersection_area / inner_area if inner_area > 0 else 0
+        h = config.get("heuristics", {})
+        self.nms_thresh = 0.35 # Lowered for more aggressive merging
+        self.head_to_feet_multiplier = h.get("head_to_feet_multiplier", 3.8)
+        self.min_confidence = 0.40 # Ignore very weak Stage 1 noise
 
     def unify_frame_detections(self, detections, frame_id="frame_0"):
-        """
-        Processes raw Stage 1 JSON into unique Person entities with a single anchor point.
-        Updated to use 'type' instead of 'class' to match the Stage 1 JSON schema.
-        """
-        bodies = [d for d in detections if d.get('type') == 'body']
-        heads = [d for d in detections if d.get('type') == 'head']
-        faces = [d for d in detections if d.get('type') == 'face']
+        # 1. Initial Noise Filter & Type Separation
+        valid_raw = [d for d in detections if d.get('score', 0) > self.min_confidence]
+        bodies = self._apply_nms([d for d in valid_raw if d['type'] == 'body'], self.nms_thresh)
+        heads = [d for d in valid_raw if d['type'] == 'head']
+        faces = [d for d in valid_raw if d['type'] == 'face']
 
-        unified_entities = []
+        unified_students = []
         used_heads = set()
         used_faces = set()
 
-        # Step 1: Base everything around detected bodies first
+        # 2. PROXIMITY-BASED PAIRING (The "Gravity" Rule)
         for b_idx, body in enumerate(bodies):
-            entity = {
-                "temp_id": f"{frame_id}_p{b_idx}",
-                "body": body['bbox'], 
-                "head": None, 
-                "face": None
+            b_box = body['bbox']
+            b_center_x = (b_box[0] + b_box[2]) / 2
+            
+            student = {
+                "id": f"{frame_id}_s{b_idx}",
+                "body": b_box, "head": None, "face": None,
+                "confidence": body['score']
             }
+
+            # Find the BEST matching head (Closest to top-center of body)
+            best_h_idx = -1
+            min_dist = 150 # Max pixel distance to consider a match
             
-            # Find contained head
             for h_idx, head in enumerate(heads):
-                if h_idx not in used_heads and self._get_iou_containment(head['bbox'], body['bbox']) > self.threshold:
-                    entity["head"] = head['bbox']
-                    used_heads.add(h_idx)
-                    break # One head per body
-            
-            # Find contained face
-            for f_idx, face in enumerate(faces):
-                if f_idx not in used_faces and self._get_iou_containment(face['bbox'], body['bbox']) > self.threshold:
-                    entity["face"] = face['bbox']
-                    used_faces.add(f_idx)
-                    break
-            
-            entity["anchor"] = self._calculate_anchor(entity)
-            unified_entities.append(entity)
-
-        # Step 2: Catch "Floating Heads" (bodies occluded by desks)
-        for h_idx, head in enumerate(heads):
-            if h_idx not in used_heads:
-                entity = {
-                    "temp_id": f"{frame_id}_h{h_idx}",
-                    "body": None, 
-                    "head": head['bbox'], 
-                    "face": None
-                }
+                if h_idx in used_heads: continue
+                h_box = head['bbox']
+                h_center_x = (h_box[0] + h_box[2]) / 2
+                h_bottom_y = h_box[3]
                 
-                # Check if a face belongs to this standalone head
+                # Dist from bottom of head to top of body
+                dist = math.sqrt((b_center_x - h_center_x)**2 + (b_box[1] - h_bottom_y)**2)
+                
+                if dist < min_dist:
+                    min_dist = dist
+                    best_h_idx = h_idx
+
+            if best_h_idx != -1:
+                student["head"] = heads[best_h_idx]['bbox']
+                used_heads.add(best_h_idx)
+
+            # Match Face to the assigned Head (if head exists)
+            if student["head"]:
                 for f_idx, face in enumerate(faces):
-                    if f_idx not in used_faces and self._get_iou_containment(face['bbox'], head['bbox']) > self.threshold:
-                        entity["face"] = face['bbox']
+                    if f_idx not in used_faces and self._is_overlap(face['bbox'], student["head"]):
+                        student["face"] = face['bbox']
                         used_faces.add(f_idx)
-                
-                entity["anchor"] = self._calculate_anchor(entity)
-                unified_entities.append(entity)
+                        break
+            
+            student["anchor"] = self._calculate_anchor(student)
+            unified_students.append(student)
 
-        # Filter out any anomalies that failed to generate an anchor
-        return [e for e in unified_entities if e["anchor"] is not None]
+        # 3. STRICT OCCLUSION RECOVERY (Only keep high-confidence "floating" heads)
+        for h_idx, head in enumerate(heads):
+            if h_idx not in used_heads and head['score'] > 0.65: # High bar for standalone heads
+                student = {
+                    "id": f"{frame_id}_h{h_idx}",
+                    "body": None, "head": head['bbox'], "face": None,
+                    "confidence": head['score']
+                }
+                student["anchor"] = self._calculate_anchor(student)
+                unified_students.append(student)
 
-    def _calculate_anchor(self, entity):
-        """Calculates the ultimate (x, y) ground contact point for Homography."""
-        if entity["body"]:
-            x1, y1, x2, y2 = entity["body"]
-            return [float((x1 + x2) / 2), float(y2)] # Bottom center of the body box
-        
-        if entity["head"]:
-            x1, y1, x2, y2 = entity["head"]
-            head_height = y2 - y1
-            # Push the anchor down to estimate where the chair/feet are
-            return [float((x1 + x2) / 2), float(y2 + (head_height * self.head_multiplier))] 
-        
+        return unified_students
+
+    def _apply_nms(self, items, threshold):
+        if not items: return []
+        sorted_items = sorted(items, key=lambda x: x['score'], reverse=True)
+        keep = []
+        while sorted_items:
+            best = sorted_items.pop(0)
+            # Aspect Ratio Filter: Real bodies are usually taller than they are wide
+            w = best['bbox'][2] - best['bbox'][0]
+            h = best['bbox'][3] - best['bbox'][1]
+            if w > (h * 1.5): continue # Skip "bodies" that are too wide (likely desks/tables)
+            
+            keep.append(best)
+            sorted_items = [
+                item for item in sorted_items 
+                if self._calculate_iou(best['bbox'], item['bbox']) < threshold
+            ]
+        return keep
+
+    def _calculate_iou(self, boxA, boxB):
+        xA, yA = max(boxA[0], boxB[0]), max(boxA[1], boxB[1])
+        xB, yB = min(boxA[2], boxB[2]), min(boxA[3], boxB[3])
+        inter = max(0, xB - xA) * max(0, yB - yA)
+        areaA = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1])
+        areaB = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
+        return inter / float(areaA + areaB - inter) if (areaA+areaB-inter) > 0 else 0
+
+    def _is_overlap(self, inner, outer):
+        # Checks if two boxes touch at all
+        return not (inner[2] < outer[0] or inner[0] > outer[2] or inner[3] < outer[1] or inner[1] > outer[3])
+
+    def _calculate_anchor(self, student):
+        if student["body"]:
+            return [(student["body"][0] + student["body"][2]) / 2, student["body"][3]]
+        if student["head"]:
+            h = student["head"][3] - student["head"][1]
+            return [(student["head"][0] + student["head"][2]) / 2, student["head"][3] + (h * self.head_to_feet_multiplier)]
         return None
